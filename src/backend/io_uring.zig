@@ -783,8 +783,11 @@ pub const Completion = struct {
                     @intCast(res)
                 else switch (@as(posix.E, @enumFromInt(-res))) {
                     .CANCELED => error.Canceled,
-                    // If a write is interrupted, we retry it automatically.
-                    .INTR => return .rearm,
+                    // Not retried: the kernel can end a write with EINTR
+                    // for good, e.g. one blocked on a PTY master when the
+                    // slave closes, and a resubmit gets EINTR again at
+                    // once, forever. The caller decides.
+                    .INTR => error.Interrupted,
                     else => |errno| posix.unexpectedErrno(errno),
                 },
             },
@@ -794,8 +797,11 @@ pub const Completion = struct {
                     @intCast(res)
                 else switch (@as(posix.E, @enumFromInt(-res))) {
                     .CANCELED => error.Canceled,
-                    // If a write is interrupted, we retry it automatically.
-                    .INTR => return .rearm,
+                    // Not retried: the kernel can end a write with EINTR
+                    // for good, e.g. one blocked on a PTY master when the
+                    // slave closes, and a resubmit gets EINTR again at
+                    // once, forever. The caller decides.
+                    .INTR => error.Interrupted,
                     else => |errno| posix.unexpectedErrno(errno),
                 },
             },
@@ -1097,6 +1103,7 @@ pub const ShutdownError = error{
 
 pub const WriteError = error{
     Canceled,
+    Interrupted,
     BrokenPipe,
     ConnectionResetByPeer,
     Unexpected,
@@ -1789,4 +1796,98 @@ test "io_uring: socket read cancellation" {
     try loop.run(.until_done);
     try testing.expectEqual(OperationType.read, @as(OperationType, read_result));
     try testing.expectError(error.Canceled, read_result.read);
+}
+
+test "io_uring: pty write pending when the slave closes is Interrupted" {
+    const testing = std.testing;
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    // A PTY pair, the master non-blocking. Raw mode on the slave, so the
+    // line discipline only queues what we write (no echo, no line
+    // editing) and the tty fills up.
+    const flags: linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    var master_flags = flags;
+    master_flags.NONBLOCK = true;
+    const master_rc = linux.open("/dev/ptmx", master_flags, 0);
+    if (linux.errno(master_rc) != .SUCCESS) return error.SkipZigTest;
+    const master: posix.fd_t = @intCast(master_rc);
+    defer xev_posix.close(master);
+
+    var unlock: c_int = 0;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&unlock))));
+    var n: c_uint = 0;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ioctl(master, linux.T.IOCGPTN, @intFromPtr(&n))));
+
+    var path_buf: [32]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/dev/pts/{d}", .{n}, 0);
+    const slave_rc = linux.open(path, flags, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(slave_rc));
+    var slave: posix.fd_t = @intCast(slave_rc);
+    defer if (slave >= 0) xev_posix.close(slave);
+
+    var t = try posix.tcgetattr(slave);
+    t.lflag.ICANON = false;
+    t.lflag.ECHO = false;
+    try posix.tcsetattr(slave, .NOW, t);
+
+    // More than the tty holds (~14 KiB here), so a write stays pending.
+    const State = struct {
+        buf: [256 * 1024]u8 = @splat('x'),
+        off: usize = 0,
+        result: ?WriteError!usize = null,
+    };
+    const state = try testing.allocator.create(State);
+    defer testing.allocator.destroy(state);
+    state.* = .{};
+
+    var c_write: Completion = .{
+        .op = .{
+            .write = .{
+                .fd = master,
+                .buffer = .{ .slice = &state.buf },
+            },
+        },
+        .userdata = state,
+        .callback = (struct {
+            fn callback(ud: ?*anyopaque, l: *Loop, c: *Completion, r: Result) CallbackAction {
+                _ = l;
+                const s = @as(*State, @ptrCast(@alignCast(ud)));
+                const written = r.write catch |err| {
+                    s.result = err;
+                    return .disarm;
+                };
+                s.off += written;
+                if (s.off == s.buf.len) {
+                    s.result = s.off;
+                    return .disarm;
+                }
+                // Partial write: the tty is filling. Rearm with the rest.
+                c.op.write.buffer = .{ .slice = s.buf[s.off..] };
+                return .rearm;
+            }
+        }).callback,
+    };
+    loop.add(&c_write);
+
+    // Once the write is pending on a full tty, close the slave. Linux ends
+    // the pending write with EINTR, and a resubmit gets EINTR again.
+    var c_timer: Completion = undefined;
+    loop.timer(&c_timer, 50, &slave, (struct {
+        fn callback(ud: ?*anyopaque, l: *Loop, c: *Completion, r: Result) CallbackAction {
+            _ = l;
+            _ = c;
+            _ = r.timer catch unreachable;
+            const fd = @as(*posix.fd_t, @ptrCast(@alignCast(ud)));
+            xev_posix.close(fd.*);
+            fd.* = -1;
+            return .disarm;
+        }
+    }).callback);
+
+    try loop.run(.until_done);
+    try testing.expect(state.off > 0);
+    try testing.expect(state.off < state.buf.len);
+    try testing.expectError(error.Interrupted, state.result.?);
 }
